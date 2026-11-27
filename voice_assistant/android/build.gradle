@@ -13,6 +13,18 @@ subprojects {
     project.buildDir = "${rootProject.buildDir}/${project.name}"
 }
 subprojects {
+    project.plugins.withId('com.android.library') {
+        project.android {
+            ndkVersion = '28.2.13676358'
+        }
+    }
+    project.plugins.withId('com.android.application') {
+        project.android {
+            ndkVersion = '28.2.13676358'
+        }
+    }
+}
+subprojects {
     project.evaluationDependsOn(':app')
 }
 

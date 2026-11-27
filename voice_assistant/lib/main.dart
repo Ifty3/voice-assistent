@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -7,8 +7,9 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:vosk_flutter/vosk_flutter.dart';
+import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa_onnx;
 
 // ============================================================================
 // CONSTANTS & PROTOCOL IDENTIFIERS
@@ -22,14 +23,11 @@ const String bleDeviceName = 'VoiceBox-CTRL';
 const String defaultEsp32Ip = '192.168.4.1';
 const int defaultEsp32Port = 81;
 
-// Lightweight Vosk Models (~40MB, 1/4 the size of Whisper)
-const String voskEnglishAsset = 'assets/models/vosk-model-small-en-us-0.15.zip';
-const String voskEnglishUrl =
-    'https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip';
-
-const String voskBanglaAsset = 'assets/models/vosk-model-small-streaming-bn.zip';
-const String voskBanglaUrl =
-    'https://alphacephei.com/vosk/models/vosk-model-small-streaming-bn.zip';
+// Sherpa-ONNX Whisper Base (Multilingual) + Silero VAD Assets
+const String whisperEncoderAsset = 'assets/models/base-encoder.int8.onnx';
+const String whisperDecoderAsset = 'assets/models/base-decoder.int8.onnx';
+const String whisperTokensAsset = 'assets/models/base-tokens.txt';
+const String sileroVadAsset = 'assets/models/silero_vad.onnx';
 
 // ============================================================================
 // PHONETIC BANGLA TO BANGLISH TRANSLITERATOR
@@ -237,7 +235,7 @@ class VoiceBoxApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: 'VoiceBox Vosk AI',
+      title: 'VoiceBox Whisper AI',
       themeMode: ThemeMode.system,
       theme: ThemeData(
         useMaterial3: true,
@@ -288,85 +286,153 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
   bool isBleScanning = false;
   bool isBleConnected = false;
 
-  // Vosk Engine
-  final VoskFlutterPlugin _vosk = VoskFlutterPlugin.instance();
-  Model? _voskModel;
-  Recognizer? _recognizer;
+  // Sherpa-ONNX Whisper + Silero VAD Engine
+  sherpa_onnx.OfflineRecognizer? _recognizer;
+  sherpa_onnx.VoiceActivityDetector? _vad;
+  String? _encoderPath;
+  String? _decoderPath;
+  String? _tokensPath;
   bool isEngineReady = false;
   bool isEngineLoading = false;
-  String currentLanguage = 'en'; // 'en' or 'bn'
+  String currentLanguage = 'auto'; // 'auto', 'en', or 'bn'
   String livePartialText = '';
 
   // Audio Pipeline
   bool isListening = false;
   double currentAudioRms = 0.0;
   final List<TranscriptItem> transcripts = [];
-  String statusMessage = 'Vosk Offline Engine Initializing...';
+  final Queue<Float32List> _audioQueue = Queue<Float32List>();
+  bool _isProcessingQueue = false;
+  String statusMessage = 'Sherpa-ONNX Whisper Engine Initializing...';
   bool showMobileDataNotice = true;
 
   @override
   void initState() {
     super.initState();
-    _initVoskEngine();
+    _initSherpaEngine();
   }
 
   @override
   void dispose() {
     _disconnectAll();
-    _recognizer?.dispose();
-    _voskModel?.dispose();
+    _audioQueue.clear();
+    _vad?.free();
+    _recognizer?.free();
     super.dispose();
   }
 
   // --------------------------------------------------------------------------
-  // VOSK ENGINE SETUP & MODEL LOADING
+  // SHERPA-ONNX WHISPER + SILERO VAD SETUP & MODEL LOADING
   // --------------------------------------------------------------------------
-  Future<void> _initVoskEngine() async {
+  Future<String> _copyAssetToLocal(String assetPath, String fileName) async {
+    final supportDir = await getApplicationSupportDirectory();
+    final modelsDir = Directory('${supportDir.path}/sherpa_models');
+    if (!await modelsDir.exists()) {
+      await modelsDir.create(recursive: true);
+    }
+
+    final targetFile = File('${modelsDir.path}/$fileName');
+    final byteData = await rootBundle.load(assetPath);
+    if (!await targetFile.exists() ||
+        await targetFile.length() != byteData.lengthInBytes) {
+      await targetFile.writeAsBytes(
+        byteData.buffer.asUint8List(
+          byteData.offsetInBytes,
+          byteData.lengthInBytes,
+        ),
+        flush: true,
+      );
+    }
+    return targetFile.path;
+  }
+
+  Future<void> _initSherpaEngine() async {
     setState(() {
       isEngineLoading = true;
-      statusMessage = 'Loading Vosk Engine ($currentLanguage)...';
+      statusMessage = 'Loading Whisper + Silero VAD models...';
     });
 
     try {
-      await _recognizer?.dispose();
-      _voskModel?.dispose();
+      sherpa_onnx.initBindings();
+
+      _vad?.free();
+      _recognizer?.free();
+      _vad = null;
       _recognizer = null;
-      _voskModel = null;
 
-      final isBangla = currentLanguage == 'bn';
-      final assetPath = isBangla ? voskBanglaAsset : voskEnglishAsset;
-      final networkUrl = isBangla ? voskBanglaUrl : voskEnglishUrl;
+      final encoderPath = await _copyAssetToLocal(
+        whisperEncoderAsset,
+        'base-encoder.int8.onnx',
+      );
+      final decoderPath = await _copyAssetToLocal(
+        whisperDecoderAsset,
+        'base-decoder.int8.onnx',
+      );
+      final tokensPath = await _copyAssetToLocal(
+        whisperTokensAsset,
+        'base-tokens.txt',
+      );
+      final vadPath = await _copyAssetToLocal(
+        sileroVadAsset,
+        'silero_vad.onnx',
+      );
 
-      String? modelPath;
+      _encoderPath = encoderPath;
+      _decoderPath = decoderPath;
+      _tokensPath = tokensPath;
 
-      // 1. Check if model is bundled in assets, fallback to network
-      try {
-        modelPath = await ModelLoader().loadFromAssets(assetPath);
-      } catch (_) {
-        modelPath = await ModelLoader().loadFromNetwork(networkUrl);
-      }
+      final whisperConfig = sherpa_onnx.OfflineWhisperModelConfig(
+        encoder: encoderPath,
+        decoder: decoderPath,
+        language: currentLanguage == 'auto' ? '' : currentLanguage,
+        task: 'transcribe',
+      );
 
-      _voskModel = await _vosk.createModel(modelPath);
-      _recognizer = await _vosk.createRecognizer(
-        model: _voskModel!,
+      final modelConfig = sherpa_onnx.OfflineModelConfig(
+        whisper: whisperConfig,
+        tokens: tokensPath,
+        modelType: 'whisper',
+        numThreads: 2,
+        debug: false,
+      );
+
+      _recognizer = sherpa_onnx.OfflineRecognizer(
+        sherpa_onnx.OfflineRecognizerConfig(model: modelConfig),
+      );
+
+      final vadConfig = sherpa_onnx.VadModelConfig(
+        sileroVad: sherpa_onnx.SileroVadModelConfig(
+          model: vadPath,
+          threshold: 0.35,
+          minSilenceDuration: 0.4,
+          minSpeechDuration: 0.2,
+          windowSize: 512,
+          maxSpeechDuration: 8.0,
+        ),
         sampleRate: 16000,
+        numThreads: 1,
+        debug: false,
+      );
+
+      _vad = sherpa_onnx.VoiceActivityDetector(
+        config: vadConfig,
+        bufferSizeInSeconds: 60.0,
       );
 
       if (!mounted) return;
       setState(() {
         isEngineReady = true;
         isEngineLoading = false;
-        statusMessage =
-            'Vosk Engine Ready (${currentLanguage == 'en' ? 'English' : 'Bangla ➔ Banglish'})';
+        statusMessage = 'Sherpa-ONNX Whisper Ready (Auto Bangla & English)';
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         isEngineLoading = false;
         isEngineReady = false;
-        statusMessage = 'Vosk Load Error: $e';
+        statusMessage = 'Sherpa-ONNX Load Error: $e';
       });
-      _showToast('Vosk Init Error: $e');
+      _showToast('Sherpa-ONNX Init Error: $e');
     }
   }
 
@@ -375,50 +441,59 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
     setState(() {
       currentLanguage = newLang;
     });
-    _initVoskEngine();
-  }
 
-  void _handleVoskPartialJson(String partialJson) {
-    try {
-      final Map<String, dynamic> data = jsonDecode(partialJson);
-      final partial = (data['partial'] as String? ?? '').trim();
-      if (mounted && partial.isNotEmpty) {
-        setState(() {
-          livePartialText = currentLanguage == 'bn'
-              ? BanglishTranscriber.convert(partial)
-              : partial;
-        });
-      }
-    } catch (_) {}
-  }
-
-  void _handleVoskResultJson(String resultJson) {
-    try {
-      final Map<String, dynamic> data = jsonDecode(resultJson);
-      final text = (data['text'] as String? ?? '').trim();
-      if (mounted && text.isNotEmpty) {
-        String outputText = text;
-        bool isBanglish = false;
-
-        if (currentLanguage == 'bn' || BanglishTranscriber.containsBangla(text)) {
-          outputText = BanglishTranscriber.convert(text);
-          isBanglish = true;
-        }
-
-        setState(() {
-          livePartialText = '';
-          transcripts.insert(
-            0,
-            TranscriptItem(
-              text: outputText,
-              language: isBanglish ? 'Banglish' : 'English',
-              timestamp: DateTime.now(),
-              isBanglish: isBanglish,
+    if (_recognizer != null &&
+        _encoderPath != null &&
+        _decoderPath != null &&
+        _tokensPath != null) {
+      final whisperLang = newLang == 'auto' ? '' : newLang;
+      _recognizer!.setConfig(
+        sherpa_onnx.OfflineRecognizerConfig(
+          model: sherpa_onnx.OfflineModelConfig(
+            whisper: sherpa_onnx.OfflineWhisperModelConfig(
+              encoder: _encoderPath!,
+              decoder: _decoderPath!,
+              language: whisperLang,
+              task: 'transcribe',
             ),
-          );
-        });
-      }
-    } catch (_) {}
+            tokens: _tokensPath!,
+            modelType: 'whisper',
+            numThreads: 2,
+            debug: false,
+          ),
+        ),
+      );
+      final label = newLang == 'auto'
+          ? 'Auto (Bangla & English)'
+          : (newLang == 'bn' ? 'Bangla' : 'English');
+      setState(() {
+        statusMessage = 'Language switched to $label';
+      });
+      _showToast('Language: $label');
+    }
+  }
+
+  void _handleRecognizedText(String rawText) {
+    final text = rawText.trim();
+    if (!mounted || text.isEmpty) return;
+
+    final bool hasBangla = BanglishTranscriber.containsBangla(text);
+    final String badgeLang = (currentLanguage == 'bn' || hasBangla)
+        ? 'Bangla'
+        : 'English';
+
+    setState(() {
+      livePartialText = '';
+      transcripts.insert(
+        0,
+        TranscriptItem(
+          text: text,
+          language: badgeLang,
+          timestamp: DateTime.now(),
+          isBanglish: badgeLang == 'Bangla',
+        ),
+      );
+    });
   }
 
   // --------------------------------------------------------------------------
@@ -466,7 +541,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
         (data) {
           if (data is List<int>) {
             wifiBytesReceived += data.length;
-            _feedAudioChunkToVosk(Uint8List.fromList(data));
+            _feedAudioChunkToPipeline(Uint8List.fromList(data));
           } else if (data is String && mounted) {
             setState(() {
               statusMessage = 'ESP32 Status: $data';
@@ -634,7 +709,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
         _bleAudioSub?.cancel();
         _bleAudioSub = _audioChar!.onValueReceived.listen((bytes) {
           if (!isWifiConnected && bytes.isNotEmpty) {
-            _feedAudioChunkToVosk(Uint8List.fromList(bytes));
+            _feedAudioChunkToPipeline(Uint8List.fromList(bytes));
           }
         });
       }
@@ -685,7 +760,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
   }
 
   // --------------------------------------------------------------------------
-  // LIVE VOSK AUDIO FEEDING (REAL-TIME STREAMING)
+  // LIVE SHERPA-ONNX VAD + WHISPER AUDIO FEEDING (REAL-TIME STREAMING)
   // --------------------------------------------------------------------------
   Future<void> _sendDeviceCommand(String cmd) async {
     try {
@@ -698,7 +773,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
 
   Future<void> _startListening() async {
     if (!isEngineReady) {
-      _showToast('Vosk engine is still initializing...');
+      _showToast('Whisper engine is still initializing...');
       return;
     }
     if (!isWifiConnected && !isBleConnected) {
@@ -706,12 +781,14 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
       return;
     }
 
+    _audioQueue.clear();
+    _vad?.reset();
     await _sendDeviceCommand('START');
 
     setState(() {
       isListening = true;
       livePartialText = '';
-      statusMessage = 'Live streaming mic data into Vosk Engine...';
+      statusMessage = 'Live streaming mic data into Whisper + VAD...';
     });
   }
 
@@ -720,39 +797,121 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
     setState(() {
       isListening = false;
       currentAudioRms = 0.0;
+      statusMessage = 'Flushing remaining speech...';
+    });
+
+    while (_isProcessingQueue) {
+      await Future.delayed(const Duration(milliseconds: 20));
+    }
+
+    if (_vad != null && _recognizer != null) {
+      _vad!.flush();
+      _decodeAvailableSegments();
+      _vad!.reset();
+    }
+    _audioQueue.clear();
+
+    if (!mounted) return;
+    setState(() {
       livePartialText = '';
       statusMessage = 'Listening stopped';
     });
   }
 
-  Future<void> _feedAudioChunkToVosk(Uint8List pcmChunk) async {
-    if (!isListening || _recognizer == null) return;
+  void _decodeAvailableSegments() {
+    if (_vad == null || _recognizer == null) return;
+    while (!_vad!.isEmpty()) {
+      final segment = _vad!.front();
+      _vad!.pop();
+      if (segment.samples.isEmpty) continue;
 
-    // Calculate RMS volume for visual meter
-    final byteData = ByteData.sublistView(pcmChunk);
-    double energy = 0;
-    for (int i = 0; i < pcmChunk.length; i += 2) {
-      final sample = byteData.getInt16(i, Endian.little);
-      energy += sample * sample;
+      if (mounted) {
+        setState(() {
+          statusMessage =
+              'Transcribing ${(segment.samples.length / 16000).toStringAsFixed(1)}s speech...';
+        });
+      }
+
+      final stream = _recognizer!.createStream();
+      stream.acceptWaveform(samples: segment.samples, sampleRate: 16000);
+      _recognizer!.decode(stream);
+      final result = _recognizer!.getResult(stream);
+      stream.free();
+
+      final text = result.text.trim();
+      if (text.isNotEmpty) {
+        _handleRecognizedText(text);
+        if (mounted) {
+          setState(() {
+            statusMessage = 'Listening (Whisper + VAD active)';
+          });
+        }
+      } else if (mounted) {
+        setState(() {
+          livePartialText = '';
+          statusMessage = 'Listening (no speech recognized in segment)';
+        });
+      }
     }
-    final double rms = sqrt(energy / (pcmChunk.length ~/ 2));
+  }
+
+  Future<void> _processAudioQueue() async {
+    if (_isProcessingQueue) return;
+    _isProcessingQueue = true;
+
+    try {
+      while (_audioQueue.isNotEmpty) {
+        final samples = _audioQueue.removeFirst();
+        if (_vad == null || _recognizer == null) continue;
+
+        _vad!.acceptWaveform(samples);
+        if (mounted && _vad!.isDetected() && livePartialText.isEmpty) {
+          setState(() {
+            livePartialText = 'Listening to speech...';
+            statusMessage = 'Speech detected by Silero VAD...';
+          });
+        }
+        if (!_vad!.isEmpty()) {
+          await Future<void>.delayed(Duration.zero);
+          _decodeAvailableSegments();
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          statusMessage = 'Whisper/VAD Error: $e';
+        });
+      }
+    } finally {
+      _isProcessingQueue = false;
+    }
+  }
+
+  void _feedAudioChunkToPipeline(Uint8List pcmChunk) {
+    if (!isListening || _vad == null || _recognizer == null) return;
+
+    final sampleCount = pcmChunk.length ~/ 2;
+    if (sampleCount == 0) return;
+
+    // Convert 16-bit PCM bytes to Float32List [-1.0, 1.0] and calculate RMS
+    final byteData = ByteData.sublistView(pcmChunk);
+    final floatSamples = Float32List(sampleCount);
+    double energy = 0;
+    for (int i = 0; i < sampleCount; i++) {
+      final sample = byteData.getInt16(i * 2, Endian.little);
+      energy += sample * sample;
+      floatSamples[i] = sample / 32768.0;
+    }
+
+    final double rms = sqrt(energy / sampleCount);
     if (mounted && (rms - currentAudioRms).abs() > 25) {
       setState(() {
         currentAudioRms = rms;
       });
     }
 
-    // Direct Real-time Streaming into Vosk
-    try {
-      final bool hasResult = await _recognizer!.acceptWaveformBytes(pcmChunk);
-      if (hasResult) {
-        final resultJson = await _recognizer!.getResult();
-        _handleVoskResultJson(resultJson);
-      } else {
-        final partialJson = await _recognizer!.getPartialResult();
-        _handleVoskPartialJson(partialJson);
-      }
-    } catch (_) {}
+    _audioQueue.addLast(floatSamples);
+    _processAudioQueue();
   }
 
   // --------------------------------------------------------------------------
@@ -894,7 +1053,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'VoiceBox (Vosk Engine)',
+              'VoiceBox (Whisper AI)',
               style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
             ),
             Text(
@@ -920,12 +1079,16 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
             onSelected: _switchLanguage,
             itemBuilder: (ctx) => [
               const PopupMenuItem(
+                value: 'auto',
+                child: Text('Auto (Bangla & English)'),
+              ),
+              const PopupMenuItem(
                 value: 'en',
-                child: Text('English (Vosk English)'),
+                child: Text('English (Whisper)'),
               ),
               const PopupMenuItem(
                 value: 'bn',
-                child: Text('Bangla ➔ Banglish (Vosk Bengali)'),
+                child: Text('Bangla (Whisper)'),
               ),
             ],
             icon: const Icon(Icons.translate),
@@ -1076,7 +1239,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
                             icon: Icons.bluetooth,
                           ),
                           _buildChipBadge(
-                            label: 'Vosk Engine',
+                            label: 'Whisper AI',
                             active: isEngineReady,
                             icon: Icons.memory,
                           ),
@@ -1161,7 +1324,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
                       return;
                     }
                     if (!isEngineReady) {
-                      _showToast('Vosk Engine is still loading... Please wait.');
+                      _showToast('Whisper AI is still loading... Please wait.');
                       return;
                     }
                     if (!anyConnected) {
@@ -1175,7 +1338,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
                     isListening
                         ? 'STOP STREAMING / RECORDING'
                         : (anyConnected
-                            ? 'START VOSK LISTENING'
+                            ? 'START WHISPER LISTENING'
                             : 'START LISTENING (Connect Wi-Fi / BLE)'),
                     style: const TextStyle(
                       fontWeight: FontWeight.bold,
@@ -1234,7 +1397,11 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Text(
-                      currentLanguage == 'bn' ? 'Banglish Output' : 'English Output',
+                      currentLanguage == 'auto'
+                          ? 'Auto (BN + EN)'
+                          : (currentLanguage == 'bn'
+                              ? 'Bangla Output'
+                              : 'English Output'),
                       style: const TextStyle(fontSize: 11, color: Colors.blueAccent),
                     ),
                   ),
@@ -1269,7 +1436,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            'Powered by Vosk Offline Engine.\nAudio from ESP32 is processed in real time!',
+                            'Powered by Sherpa-ONNX Whisper + Silero VAD.\nAudio from ESP32 is processed in real time!',
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               color: Colors.grey.shade500,
