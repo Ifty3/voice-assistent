@@ -4,7 +4,7 @@ An end-to-end **100% offline edge AI voice assistant** ecosystem combining an **
 
 ---
 
-## 📁 Repository Structure
+## 📁 Complete Repository Structure
 
 ```text
 .
@@ -30,7 +30,59 @@ An end-to-end **100% offline edge AI voice assistant** ecosystem combining an **
 
 ---
 
-## ⚡ System Architecture & Audio Pipeline
+## 🧠 Why Sherpa-ONNX Whisper Base + Silero VAD Over Vosk?
+
+Earlier iterations tested **Vosk** (`vosk_flutter` with Kaldi models). While Vosk is very lightweight (~40 MB), migrating to **Sherpa-ONNX + Whisper Base (INT8) + Silero VAD** solves fundamental limitations for real-world hardware microphone streaming and bilingual (**Bangla + English**) usage:
+
+| Feature / Metric | **Vosk (Kaldi HMM-DNN)** | **Sherpa-ONNX Whisper Base (INT8) + Silero VAD** |
+| :--- | :--- | :--- |
+| **Multilingual & Bangla Support** | Relies on separate per-language Kaldi graphs; official Kaldi 0.3.x registry lacks a ready-to-use Bengali model and switching languages requires swapping entire models. | Natively multilingual (~99 languages) in **one single unified model** — supports **`Auto (Bangla & English)`**, **`English`**, and **`Bangla`** seamlessly on the fly via config switching. |
+| **Accuracy & Context (WER)** | N-gram / limited grammar decoding struggles on conversational phrasing, accents, and mixed code-switching speech. | **680,000+ hours** Transformer encoder-decoder predicts words using full sentence context, producing substantially lower Word Error Rate (WER) plus proper punctuation and capitalization. |
+| **Noise & Mic Tolerance** | Sensitive to electret hiss, ambient fan/room noise, and ADC RF ripple; background static easily causes garbage tokens or dropped words. | Trained across diverse noisy audio; paired with **Silero VAD** (`~629 KiB`, `<1 ms` per chunk), silence/hum is stripped cleanly before inference runs. |
+| **Battery & CPU Efficiency** | Continuously decodes every silent frame at full rate. | **Silero VAD** acts as a zero-overhead gatekeeper: the heavy Whisper Transformer remains **100% idle during silence** and only wakes on real speech segments (`0.2s–8.0s`). |
+| **Mobile INT8 Speed** | Fixed Kaldi pipeline. | Dynamic **INT8 quantization** cuts Whisper Base footprint by ~50% (`~153 MiB` total ONNX weights vs >300 MB FP32) and runs accelerated ARM NEON SIMD operations via **ONNX Runtime** fully offline on-device. |
+| **Privacy & Latency** | Offline. | **100% offline** — zero audio ever leaves the phone, zero internet latency, works even while connected to the ESP32 AP with no internet access. |
+
+---
+
+## 🔌 Hardware Wiring & Firmware Setup (`esp32_firmware/`)
+
+The repository provides two dedicated Arduino firmwares matching your hardware choice:
+
+### Option 1: ESP32-C3 Super Mini + MAX9814 Analog Microphone
+Use **[esp32_firmware/voicebox_esp32_c3.ino](file:///home/sufi/Downloads/bhaia/esp32_firmware/voicebox_esp32_c3.ino)** (`Board: ESP32C3 Dev Module`).
+
+| **MAX9814 Pin** | **ESP32-C3 Super Mini Pin** | **Notes** |
+| :--- | :--- | :--- |
+| `OUT` | **`GPIO 0`** (`ADC1_CH0`) | Uses **ADC1** (`MIC_PIN 0`). ADC2 is disabled by ESP32 hardware when Wi-Fi is active; ADC1 works safely alongside Wi-Fi. |
+| `VDD` | **`3.3V`** | Stable regulated 3.3V power rail. |
+| `GND` | **`GND`** | Common ground. |
+| `GAIN` | **`VDD`** *(recommended)* or Floating | Connecting `GAIN` to `VDD` sets **40 dB** gain (prevents clipping close speech); `GND` sets 50 dB; floating sets 60 dB. |
+| `AR` | Floating *(default)* or `GND` | Attack/Release timing control. |
+
+> **Hardware Tip for Analog Mic:** Placing a small `100 nF` ceramic capacitor between `GPIO 0` and `GND` near the ESP32-C3 pin helps suppress high-frequency 2.4 GHz Wi-Fi switching ripple on analog lines.
+
+---
+
+### Option 2: Classic ESP32 + INMP441 I2S Digital Microphone *(Recommended for Best Audio)*
+Use **[esp32_firmware/voicebox_esp32_inmp441.ino](file:///home/sufi/Downloads/bhaia/esp32_firmware/voicebox_esp32_inmp441.ino)** (`Board: ESP32 Dev Module`). Digital I2S bypasses the internal analog ADC completely, eliminating 2.4 GHz Wi-Fi RF static.
+
+| **INMP441 Pin** | **Classic ESP32 Pin** | **Firmware Constant** | **Function / Notes** |
+| :--- | :--- | :--- | :--- |
+| `WS` (LRCLK) | **`GPIO 25`** | `#define I2S_WS 25` | I2S Word Select / Left-Right Clock |
+| `SCK` (BCLK) | **`GPIO 32`** | `#define I2S_SCK 32` | I2S Bit Clock |
+| `SD` (DOUT) | **`GPIO 33`** | `#define I2S_SD 33` | I2S Serial Digital Audio Out |
+| `L/R` | **`GND`** | `I2S_CHANNEL_FMT_ONLY_LEFT` | **Mandatory:** Tie to `GND` so INMP441 transmits on the Left channel matching firmware config. |
+| `VDD` | **`3.3V`** | — | **3.3V only** (do not connect to 5V!). |
+| `GND` | **`GND`** | — | Common ground. |
+
+- **Audio Conversion Inside Firmware:** Captures 32-bit raw I2S samples at **16,000 Hz** (`I2S_NUM_0`, 8 DMA buffers × 256 samples) and downshifts (`i2sBuffer[i] >> 14`, clamped `[-32768, 32767]`) into clean **16-bit signed PCM** frames (`320` samples = `640` bytes / `20 ms`).
+
+---
+
+## 🔄 End-to-End Transport & Voice Printing Pipeline
+
+Both firmwares expose **simultaneous Dual-Transport** connectivity, and the Flutter companion app works over **Wi-Fi WebSocket**, **Bluetooth Low Energy (BLE)**, or **both connected together**:
 
 ```text
  [ESP32 DevKit V1 + INMP441 + GPIO4 Button]
@@ -88,7 +140,7 @@ An end-to-end **100% offline edge AI voice assistant** ecosystem combining an **
 
 ---
 
-## 📱 Flutter Companion App (`voice_assistant/`)
+## 🛠️ Setup, Flashing & Build Guide
 
 ### Key Features
 - **100% Offline Multilingual AI (`whisper-small` int8):** Bundles `small-encoder.int8.onnx`, `small-decoder.int8.onnx`, `small-tokens.txt`, and `silero_vad.onnx` inside the APK and extracts them to `getApplicationSupportDirectory()/sherpa_models` on first launch.
@@ -117,10 +169,11 @@ git lfs pull
 2. Open `esp32_firmware/voicebox_esp32_inmp441.ino` (for ESP32 + INMP441 + Button) or `esp32_firmware/voicebox_esp32_c3.ino` (for ESP32-C3 analog mic).
 3. Select the matching board (`ESP32 Dev Module` or `ESP32C3 Dev Module`) and click **Upload**.
 
-### 3. Build Flutter Release APK
+### 3. Verify & Build Flutter Companion App
 ```bash
 cd voice_assistant
 flutter pub get
+flutter analyze
 flutter build apk --release --no-tree-shake-icons --android-skip-build-dependency-validation
 ```
 Generated APK location:
