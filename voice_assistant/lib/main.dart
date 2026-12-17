@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -18,15 +19,15 @@ const String bleServiceUuid = '12345678-1234-1234-1234-123456789000';
 const String bleCommandUuid = '12345678-1234-1234-1234-123456789001';
 const String bleStatusUuid = '12345678-1234-1234-1234-123456789002';
 const String bleAudioUuid = '12345678-1234-1234-1234-123456789003';
-const String bleDeviceName = 'VoiceBox-CTRL';
+const String bleDeviceName = 'VoiceBox';
 
 const String defaultEsp32Ip = '192.168.4.1';
 const int defaultEsp32Port = 81;
 
-// Sherpa-ONNX Whisper Base (Multilingual) + Silero VAD Assets
-const String whisperEncoderAsset = 'assets/models/base-encoder.int8.onnx';
-const String whisperDecoderAsset = 'assets/models/base-decoder.int8.onnx';
-const String whisperTokensAsset = 'assets/models/base-tokens.txt';
+// Sherpa-ONNX Whisper Small (Multilingual) + Silero VAD Assets
+const String whisperEncoderAsset = 'assets/models/small-encoder.int8.onnx';
+const String whisperDecoderAsset = 'assets/models/small-decoder.int8.onnx';
+const String whisperTokensAsset = 'assets/models/small-tokens.txt';
 const String sileroVadAsset = 'assets/models/silero_vad.onnx';
 
 // ============================================================================
@@ -221,6 +222,75 @@ class TranscriptItem {
 }
 
 // ============================================================================
+// BACKGROUND ISOLATE WORKER FOR WHISPER DECODING
+// Runs OfflineRecognizer off the UI thread so BLE/Wi-Fi & UI never freeze.
+// ============================================================================
+void _whisperWorkerEntry(SendPort mainSendPort) {
+  final workerPort = ReceivePort();
+  mainSendPort.send({'type': 'port', 'port': workerPort.sendPort});
+
+  sherpa_onnx.initBindings();
+  sherpa_onnx.OfflineRecognizer? recognizer;
+
+  workerPort.listen((dynamic message) {
+    if (message is! Map) return;
+    final cmd = message['cmd'] as String?;
+
+    if (cmd == 'init') {
+      try {
+        recognizer?.free();
+        recognizer = null;
+
+        final encoder = message['encoder'] as String;
+        final decoder = message['decoder'] as String;
+        final tokens = message['tokens'] as String;
+        final lang = message['lang'] as String;
+
+        final whisperConfig = sherpa_onnx.OfflineWhisperModelConfig(
+          encoder: encoder,
+          decoder: decoder,
+          language: lang,
+          task: 'transcribe',
+        );
+        final modelConfig = sherpa_onnx.OfflineModelConfig(
+          whisper: whisperConfig,
+          tokens: tokens,
+          modelType: 'whisper',
+          numThreads: 4,
+          debug: false,
+        );
+        recognizer = sherpa_onnx.OfflineRecognizer(
+          sherpa_onnx.OfflineRecognizerConfig(model: modelConfig),
+        );
+        mainSendPort.send({'type': 'ready', 'lang': lang});
+      } catch (e) {
+        mainSendPort.send({'type': 'error', 'message': e.toString()});
+      }
+    } else if (cmd == 'decode') {
+      final samples = message['samples'] as Float32List;
+      if (recognizer == null || samples.isEmpty) {
+        mainSendPort.send({'type': 'result', 'text': ''});
+        return;
+      }
+      try {
+        final stream = recognizer!.createStream();
+        stream.acceptWaveform(samples: samples, sampleRate: 16000);
+        recognizer!.decode(stream);
+        final result = recognizer!.getResult(stream);
+        stream.free();
+        mainSendPort.send({'type': 'result', 'text': result.text});
+      } catch (e) {
+        mainSendPort.send({'type': 'error', 'message': e.toString()});
+      }
+    } else if (cmd == 'dispose') {
+      recognizer?.free();
+      recognizer = null;
+      workerPort.close();
+    }
+  });
+}
+
+// ============================================================================
 // MAIN APPLICATION
 // ============================================================================
 void main() {
@@ -286,8 +356,11 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
   bool isBleScanning = false;
   bool isBleConnected = false;
 
-  // Sherpa-ONNX Whisper + Silero VAD Engine
-  sherpa_onnx.OfflineRecognizer? _recognizer;
+  // Sherpa-ONNX Whisper (Isolate) + Silero VAD Engine
+  Isolate? _workerIsolate;
+  SendPort? _workerSendPort;
+  ReceivePort? _workerReceivePort;
+  Completer<void>? _workerReadyCompleter;
   sherpa_onnx.VoiceActivityDetector? _vad;
   String? _encoderPath;
   String? _decoderPath;
@@ -299,6 +372,10 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
 
   // Audio Pipeline
   bool isListening = false;
+  bool _isStopping = false;
+  DateTime? _lastStopAt;
+  Timer? _audioIdleTimer;
+  int _pendingDecodes = 0;
   double currentAudioRms = 0.0;
   final List<TranscriptItem> transcripts = [];
   final Queue<Float32List> _audioQueue = Queue<Float32List>();
@@ -314,10 +391,13 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
 
   @override
   void dispose() {
+    _audioIdleTimer?.cancel();
     _disconnectAll();
     _audioQueue.clear();
     _vad?.free();
-    _recognizer?.free();
+    _workerSendPort?.send({'cmd': 'dispose'});
+    _workerReceivePort?.close();
+    _workerIsolate?.kill(priority: Isolate.immediate);
     super.dispose();
   }
 
@@ -346,58 +426,124 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
     return targetFile.path;
   }
 
+  Future<void> _ensureWorkerIsolate() async {
+    if (_workerSendPort != null) return;
+
+    _workerReceivePort?.close();
+    _workerReceivePort = ReceivePort();
+    final portCompleter = Completer<SendPort>();
+
+    _workerReceivePort!.listen((dynamic message) {
+      if (message is! Map) return;
+      final type = message['type'] as String?;
+
+      if (type == 'port') {
+        if (!portCompleter.isCompleted) {
+          portCompleter.complete(message['port'] as SendPort);
+        }
+      } else if (type == 'ready') {
+        if (_workerReadyCompleter != null &&
+            !_workerReadyCompleter!.isCompleted) {
+          _workerReadyCompleter!.complete();
+        }
+        if (mounted) {
+          final lang = message['lang'] as String? ?? '';
+          final label = lang.isEmpty
+              ? 'Auto (Bangla & English)'
+              : (lang == 'bn' ? 'Bangla' : 'English');
+          setState(() {
+            isEngineReady = true;
+            isEngineLoading = false;
+            statusMessage = 'Whisper Ready ($label)';
+          });
+        }
+      } else if (type == 'result') {
+        if (_pendingDecodes > 0) _pendingDecodes--;
+        final text = (message['text'] as String? ?? '').trim();
+        if (text.isNotEmpty) {
+          _handleRecognizedText(text);
+          if (mounted) {
+            setState(() {
+              statusMessage = _pendingDecodes > 0
+                  ? 'Transcribing...'
+                  : (isListening
+                      ? 'Hardware button active: Listening...'
+                      : 'HOLD ESP32 BUTTON (GPIO 4) TO SPEAK');
+            });
+          }
+        } else if (mounted) {
+          setState(() {
+            livePartialText = '';
+            statusMessage = _pendingDecodes > 0
+                ? 'Transcribing...'
+                : (isListening
+                    ? 'Listening (no speech recognized)'
+                    : 'Listening stopped');
+          });
+        }
+      } else if (type == 'error') {
+        if (_pendingDecodes > 0) _pendingDecodes--;
+        final err = message['message'] as String? ?? 'Unknown worker error';
+        if (_workerReadyCompleter != null &&
+            !_workerReadyCompleter!.isCompleted) {
+          _workerReadyCompleter!.completeError(Exception(err));
+        }
+        if (mounted) {
+          setState(() {
+            isEngineLoading = false;
+            statusMessage = 'Whisper Error: $err';
+          });
+        }
+      }
+    });
+
+    _workerIsolate = await Isolate.spawn(
+      _whisperWorkerEntry,
+      _workerReceivePort!.sendPort,
+    );
+    _workerSendPort = await portCompleter.future;
+  }
+
+  Future<void> _configureWorkerLanguage(String lang) async {
+    await _ensureWorkerIsolate();
+    _workerReadyCompleter = Completer<void>();
+    _workerSendPort!.send({
+      'cmd': 'init',
+      'encoder': _encoderPath!,
+      'decoder': _decoderPath!,
+      'tokens': _tokensPath!,
+      'lang': lang == 'auto' ? '' : lang,
+    });
+    await _workerReadyCompleter!.future;
+  }
+
   Future<void> _initSherpaEngine() async {
     setState(() {
       isEngineLoading = true;
-      statusMessage = 'Loading Whisper + Silero VAD models...';
+      statusMessage = 'Loading Whisper Small + Silero VAD models...';
     });
 
     try {
       sherpa_onnx.initBindings();
 
       _vad?.free();
-      _recognizer?.free();
       _vad = null;
-      _recognizer = null;
 
-      final encoderPath = await _copyAssetToLocal(
+      _encoderPath = await _copyAssetToLocal(
         whisperEncoderAsset,
-        'base-encoder.int8.onnx',
+        'small-encoder.int8.onnx',
       );
-      final decoderPath = await _copyAssetToLocal(
+      _decoderPath = await _copyAssetToLocal(
         whisperDecoderAsset,
-        'base-decoder.int8.onnx',
+        'small-decoder.int8.onnx',
       );
-      final tokensPath = await _copyAssetToLocal(
+      _tokensPath = await _copyAssetToLocal(
         whisperTokensAsset,
-        'base-tokens.txt',
+        'small-tokens.txt',
       );
       final vadPath = await _copyAssetToLocal(
         sileroVadAsset,
         'silero_vad.onnx',
-      );
-
-      _encoderPath = encoderPath;
-      _decoderPath = decoderPath;
-      _tokensPath = tokensPath;
-
-      final whisperConfig = sherpa_onnx.OfflineWhisperModelConfig(
-        encoder: encoderPath,
-        decoder: decoderPath,
-        language: currentLanguage == 'auto' ? '' : currentLanguage,
-        task: 'transcribe',
-      );
-
-      final modelConfig = sherpa_onnx.OfflineModelConfig(
-        whisper: whisperConfig,
-        tokens: tokensPath,
-        modelType: 'whisper',
-        numThreads: 2,
-        debug: false,
-      );
-
-      _recognizer = sherpa_onnx.OfflineRecognizer(
-        sherpa_onnx.OfflineRecognizerConfig(model: modelConfig),
       );
 
       final vadConfig = sherpa_onnx.VadModelConfig(
@@ -419,12 +565,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
         bufferSizeInSeconds: 60.0,
       );
 
-      if (!mounted) return;
-      setState(() {
-        isEngineReady = true;
-        isEngineLoading = false;
-        statusMessage = 'Sherpa-ONNX Whisper Ready (Auto Bangla & English)';
-      });
+      await _configureWorkerLanguage(currentLanguage);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -436,40 +577,34 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
     }
   }
 
-  void _switchLanguage(String newLang) {
+  Future<void> _switchLanguage(String newLang) async {
     if (currentLanguage == newLang) return;
     setState(() {
       currentLanguage = newLang;
+      isEngineReady = false;
+      isEngineLoading = true;
+      statusMessage = 'Switching Whisper language...';
     });
 
-    if (_recognizer != null &&
-        _encoderPath != null &&
+    if (_encoderPath != null &&
         _decoderPath != null &&
         _tokensPath != null) {
-      final whisperLang = newLang == 'auto' ? '' : newLang;
-      _recognizer!.setConfig(
-        sherpa_onnx.OfflineRecognizerConfig(
-          model: sherpa_onnx.OfflineModelConfig(
-            whisper: sherpa_onnx.OfflineWhisperModelConfig(
-              encoder: _encoderPath!,
-              decoder: _decoderPath!,
-              language: whisperLang,
-              task: 'transcribe',
-            ),
-            tokens: _tokensPath!,
-            modelType: 'whisper',
-            numThreads: 2,
-            debug: false,
-          ),
-        ),
-      );
-      final label = newLang == 'auto'
-          ? 'Auto (Bangla & English)'
-          : (newLang == 'bn' ? 'Bangla' : 'English');
-      setState(() {
-        statusMessage = 'Language switched to $label';
-      });
-      _showToast('Language: $label');
+      try {
+        await _configureWorkerLanguage(newLang);
+        final label = newLang == 'auto'
+            ? 'Auto (Bangla & English)'
+            : (newLang == 'bn' ? 'Bangla' : 'English');
+        if (mounted) {
+          _showToast('Language: $label');
+        }
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          isEngineReady = false;
+          isEngineLoading = false;
+          statusMessage = 'Language Switch Error: $e';
+        });
+      }
     }
   }
 
@@ -543,9 +678,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
             wifiBytesReceived += data.length;
             _feedAudioChunkToPipeline(Uint8List.fromList(data));
           } else if (data is String && mounted) {
-            setState(() {
-              statusMessage = 'ESP32 Status: $data';
-            });
+            _handleHardwareStatusEvent(data);
           }
         },
         onError: (err) {
@@ -697,9 +830,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
         _bleStatusSub?.cancel();
         _bleStatusSub = _statusChar!.onValueReceived.listen((bytes) {
           if (bytes.isNotEmpty && mounted) {
-            setState(() {
-              statusMessage = 'ESP32 Status: ${String.fromCharCodes(bytes)}';
-            });
+            _handleHardwareStatusEvent(String.fromCharCodes(bytes));
           }
         });
       }
@@ -771,60 +902,82 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
     } catch (_) {}
   }
 
-  Future<void> _startListening() async {
-    if (!isEngineReady) {
-      _showToast('Whisper engine is still initializing...');
-      return;
-    }
-    if (!isWifiConnected && !isBleConnected) {
-      _showToast('Connect either Wi-Fi OR Bluetooth first.');
+  void _handleHardwareStatusEvent(String rawStatus) {
+    final status = rawStatus.trim();
+    if (!mounted || status.isEmpty) return;
+
+    if (status == 'BTN_START' || status == 'RECORDING') {
+      if (isEngineReady && !isListening && !_isStopping) {
+        _lastStopAt = null;
+        _audioQueue.clear();
+        _vad?.reset();
+        setState(() {
+          isListening = true;
+          livePartialText = '';
+          statusMessage = 'Hardware button active: Listening...';
+        });
+      }
       return;
     }
 
-    _audioQueue.clear();
-    _vad?.reset();
-    await _sendDeviceCommand('START');
+    if (status == 'BTN_STOP' || status == 'IDLE') {
+      if (isListening && !_isStopping) {
+        _stopAndFlushPipeline(sendStopCommand: false);
+      }
+      return;
+    }
 
     setState(() {
-      isListening = true;
-      livePartialText = '';
-      statusMessage = 'Live streaming mic data into Whisper + VAD...';
+      statusMessage = 'ESP32 Status: $status';
     });
   }
 
-  Future<void> _stopListening() async {
-    await _sendDeviceCommand('STOP');
-    setState(() {
-      isListening = false;
-      currentAudioRms = 0.0;
-      statusMessage = 'Flushing remaining speech...';
-    });
+  Future<void> _stopAndFlushPipeline({required bool sendStopCommand}) async {
+    if (_isStopping) return;
+    _isStopping = true;
+    _lastStopAt = DateTime.now();
+    _audioIdleTimer?.cancel();
+
+    if (sendStopCommand) {
+      await _sendDeviceCommand('STOP');
+    }
+    if (mounted) {
+      setState(() {
+        isListening = false;
+        currentAudioRms = 0.0;
+        statusMessage = 'Flushing remaining speech...';
+      });
+    }
 
     while (_isProcessingQueue) {
       await Future.delayed(const Duration(milliseconds: 20));
     }
 
-    if (_vad != null && _recognizer != null) {
+    if (_vad != null && _workerSendPort != null) {
       _vad!.flush();
       _decodeAvailableSegments();
       _vad!.reset();
     }
     _audioQueue.clear();
+    _isStopping = false;
 
     if (!mounted) return;
     setState(() {
       livePartialText = '';
-      statusMessage = 'Listening stopped';
+      statusMessage = _pendingDecodes > 0
+          ? 'Transcribing final speech...'
+          : 'Listening stopped';
     });
   }
 
   void _decodeAvailableSegments() {
-    if (_vad == null || _recognizer == null) return;
+    if (_vad == null || _workerSendPort == null) return;
     while (!_vad!.isEmpty()) {
       final segment = _vad!.front();
       _vad!.pop();
       if (segment.samples.isEmpty) continue;
 
+      _pendingDecodes++;
       if (mounted) {
         setState(() {
           statusMessage =
@@ -832,26 +985,10 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
         });
       }
 
-      final stream = _recognizer!.createStream();
-      stream.acceptWaveform(samples: segment.samples, sampleRate: 16000);
-      _recognizer!.decode(stream);
-      final result = _recognizer!.getResult(stream);
-      stream.free();
-
-      final text = result.text.trim();
-      if (text.isNotEmpty) {
-        _handleRecognizedText(text);
-        if (mounted) {
-          setState(() {
-            statusMessage = 'Listening (Whisper + VAD active)';
-          });
-        }
-      } else if (mounted) {
-        setState(() {
-          livePartialText = '';
-          statusMessage = 'Listening (no speech recognized in segment)';
-        });
-      }
+      _workerSendPort!.send({
+        'cmd': 'decode',
+        'samples': segment.samples,
+      });
     }
   }
 
@@ -862,7 +999,7 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
     try {
       while (_audioQueue.isNotEmpty) {
         final samples = _audioQueue.removeFirst();
-        if (_vad == null || _recognizer == null) continue;
+        if (_vad == null || _workerSendPort == null) continue;
 
         _vad!.acceptWaveform(samples);
         if (mounted && _vad!.isDetected() && livePartialText.isEmpty) {
@@ -872,7 +1009,6 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
           });
         }
         if (!_vad!.isEmpty()) {
-          await Future<void>.delayed(Duration.zero);
           _decodeAvailableSegments();
         }
       }
@@ -888,7 +1024,35 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
   }
 
   void _feedAudioChunkToPipeline(Uint8List pcmChunk) {
-    if (!isListening || _vad == null || _recognizer == null) return;
+    if (_vad == null || _workerSendPort == null || _isStopping) return;
+
+    // Auto-start listening if ESP32 hardware button begins streaming audio
+    if (!isListening) {
+      if (!isEngineReady) return;
+      // Ignore trailing in-flight packets right after button release
+      if (_lastStopAt != null &&
+          DateTime.now().difference(_lastStopAt!).inMilliseconds < 600) {
+        return;
+      }
+      _audioQueue.clear();
+      _vad!.reset();
+      if (mounted) {
+        setState(() {
+          isListening = true;
+          livePartialText = '';
+          statusMessage = 'Hardware button active: Listening...';
+        });
+      }
+    }
+
+    // Reset inactivity timer: if ESP32 stops sending audio for 550ms,
+    // auto-stop and flush even if BTN_STOP notification was dropped.
+    _audioIdleTimer?.cancel();
+    _audioIdleTimer = Timer(const Duration(milliseconds: 550), () {
+      if (isListening && !_isStopping) {
+        _stopAndFlushPipeline(sendStopCommand: false);
+      }
+    });
 
     final sampleCount = pcmChunk.length ~/ 2;
     if (sampleCount == 0) return;
@@ -1303,49 +1467,59 @@ class _VoiceHomeScreenState extends State<VoiceHomeScreen> {
               ),
             ),
 
-            // Start / Stop Listening Button
+            // Hardware Button Status Indicator (ESP32 GPIO 4)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-              child: SizedBox(
+              child: Container(
                 width: double.infinity,
-                height: 52,
-                child: FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: isListening
-                        ? Colors.redAccent
-                        : const Color(0xFF0D6EFD),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-                  onPressed: () {
-                    if (isListening) {
-                      _stopListening();
-                      return;
-                    }
-                    if (!isEngineReady) {
-                      _showToast('Whisper AI is still loading... Please wait.');
-                      return;
-                    }
-                    if (!anyConnected) {
-                      _showToast('Please connect Wi-Fi or Bluetooth first!');
-                      return;
-                    }
-                    _startListening();
-                  },
-                  icon: Icon(isListening ? Icons.stop_circle : Icons.play_circle_fill),
-                  label: Text(
-                    isListening
-                        ? 'STOP STREAMING / RECORDING'
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: isListening
+                      ? Colors.redAccent.withAlpha(30)
+                      : (anyConnected
+                          ? Colors.green.withAlpha(25)
+                          : Colors.grey.withAlpha(25)),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: isListening
+                        ? Colors.redAccent.withAlpha(120)
                         : (anyConnected
-                            ? 'START WHISPER LISTENING'
-                            : 'START LISTENING (Connect Wi-Fi / BLE)'),
-                    style: const TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 14,
-                      letterSpacing: 0.5,
-                    ),
+                            ? Colors.green.withAlpha(100)
+                            : Colors.grey.withAlpha(70)),
                   ),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      isListening
+                          ? Icons.graphic_eq
+                          : (anyConnected ? Icons.touch_app : Icons.link_off),
+                      size: 20,
+                      color: isListening
+                          ? Colors.redAccent
+                          : (anyConnected ? Colors.greenAccent : Colors.grey),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        isListening
+                            ? 'RECORDING VIA ESP32 BUTTON...'
+                            : (anyConnected
+                                ? 'HOLD ESP32 BUTTON (GPIO 4) TO SPEAK'
+                                : 'CONNECT WI-FI OR BLE, THEN HOLD ESP32 BUTTON'),
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                          letterSpacing: 0.4,
+                          color: isListening
+                              ? Colors.redAccent
+                              : (anyConnected ? Colors.greenAccent : Colors.grey),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

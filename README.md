@@ -1,6 +1,6 @@
-# VoiceBox — Offline Edge AI Voice Assistant (ESP32 + Flutter + Whisper)
+# VoiceBox — Offline Edge AI Voice Assistant (ESP32 + Flutter + Whisper Small)
 
-An end-to-end offline edge AI voice assistant ecosystem combining **ESP32 / ESP32-C3** IoT microphone nodes (Analog ADC or **INMP441 I2S Digital Mic**) with a **Flutter** companion app powered by **Sherpa-ONNX Whisper Base** (`whisper-base` int8) and **Silero VAD** for real-time **Bangla & English** speech-to-text transcription.
+An end-to-end **100% offline edge AI voice assistant** ecosystem combining an **ESP32 / ESP32-C3** IoT microphone node (**INMP441 I2S Digital Mic** or Analog ADC Mic) with a **Flutter** companion app powered by **Sherpa-ONNX Whisper Small** (`whisper-small` int8) and **Silero VAD** for real-time **Bangla & English** speech-to-text transcription.
 
 ---
 
@@ -9,21 +9,21 @@ An end-to-end offline edge AI voice assistant ecosystem combining **ESP32 / ESP3
 ```text
 .
 ├── esp32_firmware/
-│   ├── voicebox_esp32_c3.ino          # Dual-transport (BLE + Wi-Fi WebSocket) ADC mic firmware for ESP32-C3
-│   └── voicebox_esp32_inmp441.ino     # Dual-transport INMP441 I2S digital mic firmware (ESP32 & ESP32-C3)
+│   ├── voicebox_esp32_inmp441.ino     # ESP32 DevKit V1 + INMP441 I2S + GPIO4 Button + GPIO2 LED (Recommended)
+│   └── voicebox_esp32_c3.ino          # ESP32-C3 Super Mini Analog ADC Mic firmware
 ├── voice_assistant/                   # Flutter Companion Application
-│   ├── android/                       # Android Gradle setup (Gradle 8.7, AGP 8.6, NDK 28.2, MultiDex)
+│   ├── android/                       # Native Android Gradle setup (Gradle 8.7, AGP 8.6, NDK 28.2, MultiDex)
 │   ├── assets/models/                 # Bundled offline models (tracked via Git LFS for *.onnx)
-│   │   ├── base-encoder.int8.onnx     # Whisper Base encoder (~29 MB)
-│   │   ├── base-decoder.int8.onnx     # Whisper Base decoder (~130 MB)
-│   │   ├── base-tokens.txt            # Whisper multilingual token vocabulary
+│   │   ├── small-encoder.int8.onnx    # Whisper Small encoder (~107 MB)
+│   │   ├── small-decoder.int8.onnx    # Whisper Small decoder (~250 MB)
+│   │   ├── small-tokens.txt           # Whisper multilingual token vocabulary
 │   │   └── silero_vad.onnx            # Silero VAD speech segmentation model (~644 KB)
 │   ├── lib/
-│   │   └── main.dart                  # Full app: BLE/Wi-Fi streaming, FIFO queue, Silero VAD, Whisper, UI
+│   │   └── main.dart                  # Flutter app: BLE/Wi-Fi, FIFO queue, Silero VAD, Whisper Isolate, UI
 │   ├── pubspec.yaml                   # Dependencies (sherpa_onnx, path_provider, flutter_blue_plus, etc.)
 │   ├── analysis_options.yaml
 │   └── README.md
-├── .gitattributes                     # Git LFS rules (*.onnx)
+├── .gitattributes                     # Git LFS tracking (*.onnx)
 ├── .gitignore
 └── README.md
 ```
@@ -33,71 +33,78 @@ An end-to-end offline edge AI voice assistant ecosystem combining **ESP32 / ESP3
 ## ⚡ System Architecture & Audio Pipeline
 
 ```text
- [ESP32 / ESP32-C3 + Mic]
-   ├── Wi-Fi SoftAP ("VoiceBox", ws://192.168.4.1:81) ── 640B (320 samples) 16kHz PCM ──┐
-   └── BLE Server ("VoiceBox-CTRL") ─────────────────── 2x 320B PCM + START/STOP/STATUS ──┤
-                                                                                          ▼
+ [ESP32 DevKit V1 + INMP441 + GPIO4 Button]
+   ├── Wi-Fi SoftAP ("VoiceBox", ws://192.168.4.1:81) ── 640B (320 samples) 16kHz PCM + BTN_START/BTN_STOP ──┐
+   └── BLE Server ("VoiceBox") ──────────────────────── 2x 320B PCM + BTN_START/BTN_STOP/STATUS ────────────┤
+                                                                                                            ▼
  [Flutter App]
-   Int16 LE PCM ──> Float32 [-1.0, 1.0] ──> FIFO Queue ──> Silero VAD (16kHz) ──> Whisper Base ──> UI
+   Int16 LE PCM ──> Float32 [-1.0, 1.0] ──> FIFO Queue ──> Silero VAD (16kHz) ──> Background Isolate (Whisper Small, 4 threads) ──> UI
 ```
 
-### How Real-Time Transcription Works
-1. **Audio Capture (ESP32):** Samples audio at **16 kHz, 16-bit signed mono PCM** in 20 ms frames (`320` samples = `640` bytes).
-2. **PCM Normalization:** Incoming `Uint8List` bytes are converted to `Float32List` (`sample / 32768.0`), while RMS energy is computed for the live **MIC LEVEL** meter.
-3. **Voice Activity Detection (`Silero VAD`):** Chunks are queued in a sequential FIFO queue (`_audioQueue`) and fed to `VoiceActivityDetector` (`threshold: 0.35`, `minSpeechDuration: 0.2s`, `minSilenceDuration: 0.4s`, `maxSpeechDuration: 8.0s`).
-4. **Offline Speech Recognition (`Whisper Base`):** When VAD emits a complete speech segment, `OfflineRecognizer` (`OfflineWhisperModelConfig`) decodes it locally on-device and displays the full sentence in the **Transcriptions** list.
-5. **Clean Stop Flush:** Tapping **STOP STREAMING / RECORDING** sends `STOP` to the ESP32, waits for queued audio, calls `vad.flush()`, and decodes any remaining trailing speech so no spoken words are cut off.
+### How the End-to-End Pipeline Works
+1. **Hardware Trigger (`GPIO 4` Hold-to-Record):**
+   - When the phone is connected via **Wi-Fi** or **BLE**, holding the physical **GPIO 4** button on the ESP32 turns ON the **GPIO 2** LED, sends `BTN_START`, and streams **16 kHz, 16-bit signed mono PCM** frames (`320` samples = `640` bytes / 20 ms).
+   - The Flutter app automatically enters recording state (`RECORDING VIA ESP32 BUTTON...`) and updates the live **MIC LEVEL** VU meter — no separate Start/Stop button tap is needed in the app.
+2. **PCM Normalization & Sequential Queue:**
+   - Incoming `Uint8List` PCM bytes are converted to normalized `Float32List` samples (`sample / 32768.0`) and pushed into a FIFO `Queue<Float32List>` (`_audioQueue`).
+3. **Voice Activity Detection (`Silero VAD`):**
+   - `VoiceActivityDetector` (`silero_vad.onnx`, `16 kHz`, `threshold: 0.35`, `minSpeechDuration: 0.2s`, `minSilenceDuration: 0.4s`, `maxSpeechDuration: 8.0s`) segments continuous audio into complete utterances.
+4. **Non-Blocking Background Isolate (`Whisper Small`):**
+   - Detected speech segments are dispatched to a dedicated Dart **background `Isolate`** (`_whisperWorkerEntry`) running `OfflineRecognizer` (`OfflineWhisperModelConfig`) with **`numThreads: 4`**.
+   - Keeping inference off the main UI thread prevents UI freezes, keeps `MIC LEVEL` responsive, and ensures `BTN_START` / `BTN_STOP` events are handled instantaneously.
+5. **Reliable Stop & Trailing Flush:**
+   - Releasing the `GPIO 4` button turns OFF the LED and sends `BTN_STOP`.
+   - The app applies a `600 ms` stop cooldown (preventing trailing in-flight BLE/Wi-Fi packets from re-triggering listening) plus a `550 ms` inactivity auto-stop timer (fallback if `BTN_STOP` is dropped), then runs `vad.flush()` so any trailing spoken words are transcribed and appended to the **Transcriptions** list.
 
 ---
 
-## 🔌 Hardware & Firmware (`esp32_firmware/`)
+## 🔌 Hardware Wiring & Firmware (`esp32_firmware/`)
 
-### Option A: INMP441 I2S Digital Mic (`voicebox_esp32_inmp441.ino`) — Recommended
-`voicebox_esp32_inmp441.ino` automatically selects I2S pins based on the target board (`CONFIG_IDF_TARGET_ESP32C3`):
+### Option A: ESP32 DevKit V1 + INMP441 + Button + LED (`voicebox_esp32_inmp441.ino`) — Recommended
+| Component | Pin | ESP32 GPIO | Notes |
+| :--- | :--- | :--- | :--- |
+| **INMP441** | `WS` (LRCLK) | `GPIO 25` | I2S Word Select |
+| **INMP441** | `SCK` (BCLK) | `GPIO 32` | I2S Bit Clock |
+| **INMP441** | `SD` (DOUT) | `GPIO 33` | I2S Serial Data |
+| **INMP441** | `L/R` | `GND` | Left channel |
+| **INMP441** | `VDD` / `GND` | `3.3V` / `GND` | Do **not** connect to 5V |
+| **Push Button** | One side / Other | `GPIO 4` / `GND` | Uses `INPUT_PULLUP` (active LOW, 35 ms debounce) |
+| **Status LED** | Built-in / External | `GPIO 2` | ON while recording, OFF when idle |
 
-| INMP441 Pin | Classic ESP32 (`ESP32 Dev Module`) | ESP32-C3 Super Mini (`ESP32C3 Dev Module`) |
-| :--- | :--- | :--- |
-| `WS` (LRCLK) | `GPIO 25` | `GPIO 4` |
-| `SCK` (BCLK) | `GPIO 32` | `GPIO 5` |
-| `SD` (DOUT) | `GPIO 33` | `GPIO 6` |
-| `L/R` | `GND` (Left Channel) | `GND` (Left Channel) |
-| `VDD` | `3.3V` | `3.3V` |
-| `GND` | `GND` | `GND` |
-
-### Option B: Analog Mic (`voicebox_esp32_c3.ino`)
+### Option B: ESP32-C3 Super Mini + Analog Mic (`voicebox_esp32_c3.ino`)
 - **Board:** `ESP32C3 Dev Module`
 - **Connections:** `OUT` → `GPIO 0` (`ADC1_CH0`), `VCC` → `3.3V`, `GND` → `GND`
 
 ### Transport Protocol Specification
 - **Wi-Fi SoftAP + WebSocket:**
   - **SSID:** `VoiceBox` | **Password:** `voice1234`
-  - **WebSocket:** `ws://192.168.4.1:81/` (binary frames of 640 bytes; supports text commands `START`, `STOP`)
+  - **WebSocket:** `ws://192.168.4.1:81/` (640-byte binary PCM frames + text status/commands `BTN_START`, `BTN_STOP`, `START`, `STOP`)
 - **Bluetooth Low Energy (BLE):**
-  - **Device Name:** `VoiceBox-CTRL`
+  - **Advertised Name:** `VoiceBox` (for `voicebox_esp32_inmp441.ino`)
   - **Service UUID:** `12345678-1234-1234-1234-123456789000`
   - **Command Char (Write):** `12345678-1234-1234-1234-123456789001` (`START`, `STOP`, `STATUS`)
-  - **Status Char (Read/Notify):** `12345678-1234-1234-1234-123456789002`
-  - **Audio Data Char (Notify):** `12345678-1234-1234-1234-123456789003` (two 320-byte notifications per 640-byte frame)
+  - **Status Char (Read/Notify):** `12345678-1234-1234-1234-123456789002` (`READY`, `BTN_START`, `BTN_STOP`, `RECORDING`, `IDLE`)
+  - **Audio Data Char (Notify):** `12345678-1234-1234-1234-123456789003` (two consecutive 320-byte notifications per 640-byte frame)
 
 ---
 
 ## 📱 Flutter Companion App (`voice_assistant/`)
 
 ### Key Features
-- **100% Offline AI:** Bundles `base-encoder.int8.onnx`, `base-decoder.int8.onnx`, `base-tokens.txt`, and `silero_vad.onnx` in app assets and copies them to `getApplicationSupportDirectory()/sherpa_models` on startup.
+- **100% Offline Multilingual AI (`whisper-small` int8):** Bundles `small-encoder.int8.onnx`, `small-decoder.int8.onnx`, `small-tokens.txt`, and `silero_vad.onnx` inside the APK and extracts them to `getApplicationSupportDirectory()/sherpa_models` on first launch.
 - **3-Mode Language Switcher (Top-Right Translate Icon):**
-  - **Auto (Bangla & English):** `language: ""` — auto-detects and transcribes both Bangla and English.
+  - **Auto (Bangla & English):** `language: ""` — auto-detects spoken Bangla or English.
   - **English (Whisper):** `language: "en"`.
-  - **Bangla (Whisper):** `language: "bn"` — outputs Bangla Unicode script.
-- **Pre-Flight Socket Diagnostics & Presets:** Verifies TCP reachability (`Socket.connect`) before opening the WebSocket, with quick presets for `192.168.4.1:81` (ESP32 AP) and LAN router IPs.
-- **Live Status & VU Meter:** Shows real-time mic RMS level, transport badges (`Wi-Fi Socket`, `Bluetooth`, `Whisper AI`), and 1-tap copy transcript cards.
+  - **Bangla (Whisper):** `language: "bn"` — outputs Bangla Unicode script directly.
+- **Pre-Flight Socket Diagnostics & Presets:** Verifies TCP reachability (`Socket.connect`) before WebSocket handshake, with quick presets for `192.168.4.1:81` (ESP32 AP) and custom LAN IPs.
+- **Live Status & Transcript Cards:** Displays hardware button status (`HOLD ESP32 BUTTON (GPIO 4) TO SPEAK`), live mic VU meter, transport badges (`Wi-Fi Socket`, `Bluetooth`, `Whisper AI`), and 1-tap copy cards.
 
 ---
 
 ## 🛠️ Build & Setup Guide
 
 ### 1. Clone with Git LFS
-Because the Whisper ONNX models are stored with Git LFS, ensure Git LFS is installed before cloning/pulling:
+The Whisper ONNX models are stored in **Git LFS**. Install Git LFS before cloning/pulling:
 ```bash
 git lfs install
 git clone https://github.com/Ifty3/voice-assistent.git
@@ -107,8 +114,8 @@ git lfs pull
 
 ### 2. Flash ESP32 Firmware (Arduino IDE)
 1. Install required libraries in Arduino IDE: `WebSockets` (by Markus Sattler), `WiFi`, `BLEDevice`.
-2. Open `esp32_firmware/voicebox_esp32_inmp441.ino` (for INMP441) or `esp32_firmware/voicebox_esp32_c3.ino` (for analog mic).
-3. Select your board (`ESP32 Dev Module` or `ESP32C3 Dev Module`) and click **Upload**.
+2. Open `esp32_firmware/voicebox_esp32_inmp441.ino` (for ESP32 + INMP441 + Button) or `esp32_firmware/voicebox_esp32_c3.ino` (for ESP32-C3 analog mic).
+3. Select the matching board (`ESP32 Dev Module` or `ESP32C3 Dev Module`) and click **Upload**.
 
 ### 3. Build Flutter Release APK
 ```bash
@@ -116,12 +123,12 @@ cd voice_assistant
 flutter pub get
 flutter build apk --release --no-tree-shake-icons --android-skip-build-dependency-validation
 ```
-The generated APK will be at:
+Generated APK location:
 `voice_assistant/build/app/outputs/flutter-apk/app-release.apk`
 
 ---
 
 ## 🔧 Troubleshooting
-- **Wi-Fi connects to `VoiceBox` but WebSocket fails:** Turn off Mobile Data (LTE/5G) on your Android phone and choose **Stay Connected** on the "No Internet Access" prompt so Android routes socket traffic to `192.168.4.1`.
-- **BLE audio choppy or noisy:** Prefer **Wi-Fi Socket** mode for full 640-byte WebSocket frames without BLE MTU fragmentation.
-- **Gradle NDK / SDK build issues on Windows:** Ensure Android NDK `28.2.13676358` is installed in Android Studio SDK Manager (`android/build.gradle` pins all subprojects to `28.2.13676358`).
+- **Wi-Fi connects to `VoiceBox` but WebSocket fails:** Turn OFF Mobile Data (LTE/5G) on Android and tap **Stay Connected** on the "No Internet Access" prompt so socket traffic routes to `192.168.4.1`.
+- **BLE audio choppy or packets dropped:** Prefer **Wi-Fi Socket** mode (`Connect Wi-Fi`) for full 640-byte WebSocket frames without BLE MTU fragmentation.
+- **Gradle NDK build issues on Windows:** Ensure Android NDK `28.2.13676358` is installed in Android Studio SDK Manager (`voice_assistant/android/build.gradle` pins all subprojects to `28.2.13676358`).
